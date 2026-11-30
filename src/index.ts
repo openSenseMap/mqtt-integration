@@ -58,19 +58,24 @@ async function syncIntegrations(mqttManager: MqttClientManager) {
         topic: integration.topic
       });
       
-      if (!mqttManager.isConnected(integration.deviceId)) {
+      if (!mqttManager.getIntegration(integration.deviceId)) {
         try {
           await mqttManager.connect(integration);
-          logger.info(`✅ Connected to MQTT for device ${integration.deviceId}`);
+          logger.info(
+            `✅ Started MQTT connection for device ${integration.deviceId}`
+          );
         } catch (error) {
           logger.error(`❌ Failed to connect device ${integration.deviceId}`, { error });
         }
       } else {
-        logger.info(`⏭️ Device ${integration.deviceId} already connected`);
+        logger.info(`⏭️ Device ${integration.deviceId} already managed`);
       }
     }
     
-    logger.info(`✅ Sync complete: ${mqttManager.getConnectionCount()} active connections`);
+    logger.info(
+      `✅ Sync complete: ${integrations.length} enabled integrations loaded, ` +
+      `${mqttManager.getConnectionCount()} currently ready`
+    );
   } catch (error) {
     logger.error('❌ Failed to sync integrations', { error });
     throw error;

@@ -7,3 +7,6 @@ coverage/
 
 dist/
 build/
+
+# Local database dumps can contain MQTT broker credentials.
+/backups/

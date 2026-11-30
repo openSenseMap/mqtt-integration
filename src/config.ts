@@ -20,7 +20,6 @@ export const config: Config = {
   API_URL: getEnv("API_URL", "http://localhost:3000"),
   API_SERVICE_KEY: getEnv("API_SERVICE_KEY"),
   PORT: getEnvNumber("PORT", 3001),
-  RETRY_ATTEMPTS: getEnvNumber("RETRY_ATTEMPTS", 5),
   RETRY_DELAY_MS: getEnvNumber("RETRY_DELAY_MS", 60000),
   BATCH_SIZE: getEnvNumber("BATCH_SIZE", 50),
   BATCH_INTERVAL_MS: getEnvNumber("BATCH_INTERVAL_MS", 2000),

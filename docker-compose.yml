@@ -7,11 +7,14 @@ services:
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: mqtt_service
     ports:
-      - "5433:5432"
+      - '5433:5432'
     volumes:
-      - mqtt-db-data:/var/lib/postgresql/data
+      # PostgreSQL 18+ stores versioned clusters below this parent directory.
+      # Mounting the legacy /var/lib/postgresql/data path can make a recreated
+      # container initialize a fresh database instead of reusing this volume.
+      - mqtt-db-data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ['CMD-SHELL', 'pg_isready -U postgres']
       interval: 5s
       timeout: 5s
       retries: 5

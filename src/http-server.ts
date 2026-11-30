@@ -24,13 +24,15 @@ interface IntegrationRequest {
   };
 }
 
+const MQTT_URL_PREFIXES = ['mqtt://', 'mqtts://', 'ws://', 'wss://'];
+
 function validateIntegrationRequest(body: any): { valid: boolean; errors?: string[] } {
   const errors: string[] = [];
 
   if (!body.url || typeof body.url !== 'string') {
     errors.push('url is required and must be a string');
-  } else if (!body.url.startsWith('ws://') && !body.url.startsWith('wss://') && !body.url.startsWith('mqtt://')) {
-    errors.push('url must start with ws:// or wss:// or mqtt://');
+  } else if (!MQTT_URL_PREFIXES.some((prefix) => body.url.startsWith(prefix))) {
+    errors.push('url must start with ws://, wss://, mqtt://, or mqtts://');
   }
 
   if (!body.topic || typeof body.topic !== 'string') {
@@ -93,7 +95,6 @@ export function createHttpServer(
   app.put('/integrations/:deviceId', requireServiceKey, async (req, res) => {
     try {
       const { deviceId } = req.params;
-      console.log("device id")
       
       const validation = validateIntegrationRequest(req.body);
       if (!validation.valid) {
@@ -159,7 +160,7 @@ export function createHttpServer(
 
       // Start actual MQTT connection
       // dont await here in order not to block
-      mqttManager.connect({
+      void mqttManager.connect({
         deviceId: deviceId,
         enabled: integration.enabled,
         url: integration.url,
@@ -167,6 +168,10 @@ export function createHttpServer(
         messageFormat: integration.messageFormat as 'json' | 'csv',
         decodeOptions: integration.decodeOptions as any,
         connectionOptions: integration.connectionOptions as any,
+      }).catch((error) => {
+        logger.error(`Failed to start MQTT connection for device ${deviceId}`, {
+          error,
+        });
       });
 
       res.json(integration);

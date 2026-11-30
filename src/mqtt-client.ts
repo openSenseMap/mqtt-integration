@@ -1,14 +1,18 @@
-import mqtt, { type MqttClient, type IClientOptions } from "mqtt";
-import { logger } from "./logger.js";
+import mqtt, { type IClientOptions, type MqttClient } from "mqtt";
 import { config } from "./config.js";
+import { logger } from "./logger.js";
+import type { MessageProcessor } from "./message-processor.js";
 import type { MqttIntegration } from "./types.js";
-import { MessageProcessor } from "./message-processor.js";
 
 interface ConnectionState {
-  client?: MqttClient;
-  retryCount: number;
-  retryTimer?: NodeJS.Timeout;
   integration: MqttIntegration;
+  client?: MqttClient;
+  ready: boolean;
+  stopped: boolean;
+  subscriptionGeneration: number;
+  startPromise?: Promise<void>;
+  stopPromise?: Promise<void>;
+  detachListeners?: () => void;
 }
 
 const USER_CONNECT_OPTIONS_ALLOWED_KEYS = [
@@ -29,122 +33,147 @@ export class MqttClientManager {
   }
 
   /**
-   * Connect to MQTT broker for a device
+   * Start an MQTT connection lifecycle for a device. MQTT.js owns transport
+   * recovery; this manager only coordinates application state and replacement.
    */
-  async connect(integration: MqttIntegration): Promise<void> {
+  connect(integration: MqttIntegration): Promise<void> {
     const { deviceId } = integration;
+    const previousState = this.connections.get(deviceId);
+    const state: ConnectionState = {
+      integration,
+      ready: false,
+      stopped: false,
+      subscriptionGeneration: 0,
+    };
 
-    // disconnect any running connections before reconnecting
-    await this.disconnect(deviceId);
+    // Publish the replacement before awaiting teardown. Together with the
+    // identity checks below, this guarantees that the newest update wins.
+    this.connections.set(deviceId, state);
 
-    logger.info(`Connecting MQTT for device ${deviceId}`);
+    const startPromise = this.startState(state, previousState);
+    state.startPromise = startPromise;
+    return startPromise;
+  }
+
+  private async startState(state: ConnectionState, previousState?: ConnectionState): Promise<void> {
+    if (previousState) {
+      await this.stopState(previousState);
+    }
+
+    if (!this.isCurrent(state)) return;
+
+    const { deviceId, url } = state.integration;
+    logger.info(`Starting MQTT connection for device ${deviceId}`);
 
     try {
-      const client = await this.createClient(integration);
+      this.createClient(state);
+    } catch (error) {
+      if (!this.isCurrent(state)) return;
 
-      this.connections.set(deviceId, {
-        client,
-        retryCount: 0,
-        integration,
+      state.stopped = true;
+      this.connections.delete(deviceId);
+      logger.error(`Failed to start MQTT connection for device ${deviceId}`, {
+        error,
+        url,
       });
-
-      logger.info(`✅ Connected MQTT for device ${deviceId}`);
-    } catch (err) {
-      logger.error(`Failed to connect device ${deviceId}`, { error: err });
-      this.scheduleRetry(integration, 0);
+      throw error;
     }
   }
 
-  /**
-   * Create MQTT client with retry logic
-   */
-  private async createClient(
-    integration: MqttIntegration
-  ): Promise<MqttClient> {
-    const { deviceId, url, topic, connectionOptions } = integration;
-
-    // Parse and validate connection options
+  private createClient(state: ConnectionState): void {
+    const { deviceId, url, topic, connectionOptions } = state.integration;
     const opts = this.parseConnectionOptions(connectionOptions);
 
-    return new Promise((resolve, reject) => {
-      let errorRetries = config.RETRY_ATTEMPTS;
-      let closeRetries = config.RETRY_ATTEMPTS;
-
-      logger.debug(`Creating MQTT client for ${deviceId}`, {
-        url,
-        topic,
-        clientId: opts.clientId,
-      });
-
-      const client = mqtt.connect(url, opts);
-
-      const cleanup = () => {
-        client.removeAllListeners();
-      };
-
-      client.on("error", (err) => {
-        errorRetries--;
-        logger.warn(
-          `MQTT error for ${deviceId} (${errorRetries} retries left)`,
-          { error: err }
-        );
-
-        if (errorRetries === 0) {
-          cleanup();
-          client.end(true);
-          reject(err);
-        }
-      });
-
-      client.on("close", () => {
-        closeRetries--;
-        logger.warn(
-          `MQTT closed for ${deviceId} (${closeRetries} retries left)`
-        );
-
-        if (closeRetries === 0) {
-          cleanup();
-          client.end(true);
-          reject(new Error("Connection closed after retries"));
-        }
-      });
-
-      client.on("connect", () => {
-        logger.debug(`MQTT connected, subscribing to topic: ${topic}`);
-
-        client.subscribe(topic, (err) => {
-          if (err) {
-            cleanup();
-            reject(err);
-            return;
-          }
-
-          logger.info(`Subscribed to topic ${topic} for device ${deviceId}`);
-
-          // Setup message handler
-          client.on("message", (topic, message) => {
-            this.messageProcessor.processMessage(integration, topic, message);
-          });
-
-          // Handle unexpected disconnection
-          client.on("close", () => {
-            logger.warn(`Connection closed for device ${deviceId}`);
-            this.connections.delete(deviceId);
-            // TODO: Schedule reconnection attempt
-          });
-
-          resolve(client);
-        });
-      });
+    logger.debug(`Creating MQTT client for ${deviceId}`, {
+      url,
+      topic,
+      clientId: opts.clientId,
     });
+
+    const client = mqtt.connect(url, opts);
+    state.client = client;
+
+    const invalidateSubscription = () => {
+      state.ready = false;
+      state.subscriptionGeneration += 1;
+    };
+
+    const onConnect = () => {
+      if (!this.isCurrentClient(state, client)) return;
+
+      state.ready = false;
+      const subscriptionGeneration = ++state.subscriptionGeneration;
+      void this.subscribe(state, client, subscriptionGeneration);
+    };
+
+    const onClose = () => {
+      invalidateSubscription();
+      if (!this.isCurrentClient(state, client)) return;
+      logger.warn(`MQTT connection closed for device ${deviceId}`);
+    };
+
+    const onOffline = () => {
+      invalidateSubscription();
+    };
+
+    const onError = (error: Error) => {
+      if (!this.isCurrentClient(state, client)) return;
+      logger.warn(`MQTT error for device ${deviceId}`, { error });
+    };
+
+    const onMessage = (messageTopic: string, message: Buffer) => {
+      if (!this.isCurrentClient(state, client) || !state.ready) return;
+
+      void this.messageProcessor.processMessage(state.integration, messageTopic, message);
+    };
+
+    state.detachListeners = () => {
+      client.off("connect", onConnect);
+      client.off("offline", onOffline);
+      client.off("close", onClose);
+      client.off("error", onError);
+      client.off("message", onMessage);
+    };
+
+    client.on("connect", onConnect);
+    client.on("offline", onOffline);
+    client.on("close", onClose);
+    client.on("error", onError);
+    client.on("message", onMessage);
+  }
+
+  private async subscribe(
+    state: ConnectionState,
+    client: MqttClient,
+    subscriptionGeneration: number,
+  ): Promise<void> {
+    const { deviceId, topic } = state.integration;
+    logger.debug(`MQTT connected, subscribing to topic: ${topic}`);
+
+    try {
+      await client.subscribeAsync(topic);
+    } catch (error) {
+      if (this.isActiveSubscription(state, client, subscriptionGeneration)) {
+        logger.error(`Failed to subscribe device ${deviceId} to ${topic}`, {
+          error,
+        });
+      }
+      return;
+    }
+
+    // A stale SUBACK may arrive after replacement or transport closure.
+    if (!this.isActiveSubscription(state, client, subscriptionGeneration) || !client.connected) {
+      return;
+    }
+
+    state.ready = true;
+    logger.info(`Subscribed to topic ${topic} for device ${deviceId}`);
   }
 
   /**
-   * Parse and validate user-provided connection options
+   * Parse user-provided options while keeping lifecycle policy manager-owned.
    */
-  private parseConnectionOptions(
-    userOptions?: Record<string, any>
-  ): IClientOptions {
+  private parseConnectionOptions(userOptions?: Record<string, any>): IClientOptions {
     const opts: IClientOptions = {};
 
     if (userOptions && typeof userOptions === "object") {
@@ -155,57 +184,93 @@ export class MqttClientManager {
       }
     }
 
-    // Generate clientId if not provided
     if (!opts.clientId || typeof opts.clientId !== "string") {
       opts.clientId = `osm_${Math.random().toString(16).substring(2, 10)}`;
     }
 
-    // Default connect timeout
-    if (!opts.connectTimeout || isNaN(Number(opts.connectTimeout))) {
-      opts.connectTimeout = 5000;
-    }
+    const connectTimeout = Number(opts.connectTimeout);
+    opts.connectTimeout =
+      Number.isFinite(connectTimeout) && connectTimeout > 0 ? connectTimeout : 5000;
+
+    const reconnectPeriod = Number(config.RETRY_DELAY_MS);
+    opts.reconnectPeriod =
+      Number.isFinite(reconnectPeriod) && reconnectPeriod > 0 ? reconnectPeriod : 60000;
+
+    // Explicit broker refusals usually indicate invalid credentials or ACLs.
+    // Timeouts and dropped transports still reconnect with this disabled.
+    opts.reconnectOnConnackError = false;
+
+    // Subscribe explicitly after every connection so readiness represents a
+    // successful SUBACK, not merely an established transport.
+    opts.resubscribe = false;
 
     return opts;
   }
 
   /**
-   * Schedule retry with exponential backoff
+   * Stop a state exactly once. Waiting for startPromise serializes overlapping
+   * replacements without allowing an intermediate client to start.
    */
-  private scheduleRetry(
-    integration: MqttIntegration,
-    currentRetryCount: number
-  ): void {
-    const { deviceId } = integration;
+  private async stopState(state: ConnectionState): Promise<void> {
+    if (!state.stopPromise) {
+      state.stopped = true;
+      state.ready = false;
+      state.subscriptionGeneration += 1;
 
-    if (currentRetryCount >= config.RETRY_ATTEMPTS) {
-      logger.error(
-        `Max retries (${config.RETRY_ATTEMPTS}) reached for device ${deviceId}. Giving up.`
-      );
-      return;
+      state.stopPromise = (async () => {
+        if (state.startPromise) {
+          try {
+            await state.startPromise;
+          } catch {
+            // Startup failures are logged and returned to the original caller.
+            // They must not prevent a newer configuration from replacing it.
+          }
+        }
+
+        const client = state.client;
+        if (!client) return;
+
+        try {
+          // endAsync clears MQTT.js's reconnect timer. Keep our listeners in
+          // place until it finishes so shutdown-time errors remain handled.
+          await client.endAsync(true);
+        } catch (error) {
+          logger.warn(`Error closing client for ${state.integration.deviceId}`, {
+            error,
+          });
+        } finally {
+          state.detachListeners?.();
+          state.detachListeners = undefined;
+          if (state.client === client) {
+            state.client = undefined;
+          }
+        }
+      })();
     }
 
-    // Exponential backoff: RETRY_DELAY_MS * 2^retryCount
-    const retryDelay = config.RETRY_DELAY_MS * Math.pow(2, currentRetryCount);
+    await state.stopPromise;
+  }
 
-    logger.info(
-      `Retrying connection for ${deviceId} in ${retryDelay / 1000}s (attempt ${
-        currentRetryCount + 1
-      }/${config.RETRY_ATTEMPTS})`
+  private isCurrent(state: ConnectionState): boolean {
+    return !state.stopped && this.connections.get(state.integration.deviceId) === state;
+  }
+
+  private isCurrentClient(state: ConnectionState, client: MqttClient): boolean {
+    return this.isCurrent(state) && state.client === client;
+  }
+
+  private isActiveSubscription(
+    state: ConnectionState,
+    client: MqttClient,
+    subscriptionGeneration: number,
+  ): boolean {
+    return (
+      this.isCurrentClient(state, client) && state.subscriptionGeneration === subscriptionGeneration
     );
-
-    const timer = setTimeout(() => {
-      this.connect(integration);
-    }, retryDelay);
-
-    this.connections.set(deviceId, {
-      retryCount: currentRetryCount + 1,
-      retryTimer: timer,
-      integration,
-    });
   }
 
   /**
-   * Disconnect device from MQTT broker
+   * Disconnect a device and cancel MQTT.js recovery for it.
    */
   async disconnect(deviceId: string): Promise<void> {
     const state = this.connections.get(deviceId);
@@ -213,51 +278,51 @@ export class MqttClientManager {
 
     logger.info(`Disconnecting device ${deviceId}`);
 
-    // Clear retry timer if exists
-    if (state.retryTimer) {
-      clearTimeout(state.retryTimer);
-    }
-
-    // Close client if exists
-    if (state.client) {
-      try {
-        await state.client.endAsync();
-      } catch (err) {
-        logger.warn(`Error closing client for ${deviceId}`, { error: err });
-      }
-    }
-
+    // Invalidate synchronously so stale callbacks and messages are ignored
+    // while asynchronous client teardown is in progress.
     this.connections.delete(deviceId);
+    await this.stopState(state);
+
     logger.info(`Disconnected device ${deviceId}`);
   }
 
   /**
-   * Disconnect all clients (for graceful shutdown)
+   * Disconnect all clients and cancel their MQTT.js reconnect loops.
    */
   async disconnectAll(): Promise<void> {
     logger.info("Disconnecting all MQTT clients...");
-    const promises = Array.from(this.connections.keys()).map((id) =>
-      this.disconnect(id)
-    );
-    await Promise.all(promises);
+
+    const states = Array.from(this.connections.values());
+    for (const state of states) {
+      if (this.connections.get(state.integration.deviceId) === state) {
+        this.connections.delete(state.integration.deviceId);
+      }
+    }
+
+    await Promise.all(states.map((state) => this.stopState(state)));
     logger.info("All MQTT clients disconnected");
   }
 
   getConnectionCount(): number {
-    return Array.from(this.connections.values()).filter((s) => s.client).length;
+    return Array.from(this.connections.values()).filter((state) => this.isReady(state)).length;
   }
 
   isConnected(deviceId: string): boolean {
     const state = this.connections.get(deviceId);
-    return !!(state && state.client);
+    return state ? this.isReady(state) : false;
   }
 
   getConnectedDeviceIds(): string[] {
-    return Array.from(this.connections.keys());
+    return Array.from(this.connections.entries())
+      .filter(([, state]) => this.isReady(state))
+      .map(([deviceId]) => deviceId);
   }
-  
+
   getIntegration(deviceId: string) {
     return this.connections.get(deviceId)?.integration;
   }
-  
+
+  private isReady(state: ConnectionState): boolean {
+    return this.isCurrent(state) && state.ready && state.client?.connected === true;
+  }
 }

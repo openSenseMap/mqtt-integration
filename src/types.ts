@@ -56,7 +56,6 @@ export interface Config {
   API_URL: string;
   API_SERVICE_KEY: string;
   PORT: number;
-  RETRY_ATTEMPTS: number;
   RETRY_DELAY_MS: number;
   BATCH_SIZE: number;
   BATCH_INTERVAL_MS: number;
